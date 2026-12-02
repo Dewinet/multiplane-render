@@ -1,0 +1,162 @@
+# Render paralel: rencana -> ≤20 potongan dirender bersamaan -> dirakit + audio.
+# Potongan & hasil akhir dititipkan ke rilis di repo studio (privat), BUKAN artifact repo publik ini.
+name: render
+on:
+  workflow_dispatch:
+    inputs:
+      ep:
+        description: folder episode di repo studio (episodes/<ep>)
+        default: nokia
+        required: true
+      chunks:
+        description: jumlah runner paralel (maks 20)
+        default: '20'
+      limit:
+        description: uji singkat, hanya N detik pertama (0 = penuh)
+        default: '0'
+      fake:
+        description: timing palsu, tanpa narasi (uji visual sebelum TTS)
+        type: boolean
+        default: false
+      crf:
+        description: kualitas video (lebih kecil = lebih bagus/besar)
+        default: '20'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-${{ inputs.ep }}
+  cancel-in-progress: true
+
+env:
+  EP: ${{ inputs.ep }}
+  CHUNKS: ${{ inputs.chunks }}
+  LIMIT: ${{ inputs.limit }}
+  CRF: ${{ inputs.crf }}
+  FAKE: ${{ inputs.fake && '--fake' || '' }}
+  STUDIO: Dewinet/multiplane-studio
+  HF: hyperframes@0.10.9
+  HYPERFRAMES_SKIP_SKILLS: '1'
+  DO_NOT_TRACK: '1'
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tag: ${{ steps.rel.outputs.tag }}
+    steps:
+      - name: validasi input
+        run: |
+          [[ "$EP" =~ ^[a-z0-9-]+$ ]] || { echo "nama episode tidak valid"; exit 1; }
+          [[ "$CHUNKS" =~ ^[0-9]+$ && "$LIMIT" =~ ^[0-9.]+$ && "$CRF" =~ ^[0-9]+$ ]] || { echo "input angka tidak valid"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          repository: Dewinet/multiplane-studio
+          token: ${{ secrets.STUDIO_TOKEN }}
+          path: studio
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: plan
+        working-directory: studio
+        run: node engine/build/plan.mjs --ep "episodes/$EP" --chunks "$CHUNKS" --limit "$LIMIT" $FAKE --out build/plan.json
+      - id: rel
+        env:
+          GH_TOKEN: ${{ secrets.STUDIO_TOKEN }}
+        run: |
+          tag="chunks-${{ github.run_id }}"
+          gh release create "$tag" -R "$STUDIO" --draft --title "$tag" --notes "potongan render sementara" > /dev/null
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      max-parallel: 20
+      matrix:
+        i: ${{ fromJson(needs.plan.outputs.matrix) }}
+    env:
+      I: ${{ matrix.i }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Dewinet/multiplane-studio
+          token: ${{ secrets.STUDIO_TOKEN }}
+          path: studio
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: ffmpeg + chrome
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          npx --yes "$HF" telemetry disable > /dev/null 2>&1 || true
+          npx --yes "$HF" browser ensure > /dev/null
+      - name: susun potongan
+        working-directory: studio
+        run: |
+          node engine/build/plan.mjs --ep "episodes/$EP" --chunks "$CHUNKS" --limit "$LIMIT" $FAKE --out build/plan.json > /dev/null 2>&1
+          read S E < <(node -e "const c=require('./build/plan.json').chunks[+process.env.I];console.log(c.start,c.end)")
+          node engine/build/bundle.mjs --ep "episodes/$EP" --out build/chunk --start "$S" --end "$E" $FAKE
+      - name: render
+        working-directory: studio
+        run: |
+          N=$(printf %02d "$I")
+          npx --yes "$HF" render build/chunk -o "build/chunk_$N.mp4" --fps 30 --crf "$CRF" --quiet
+          ls -la "build/chunk_$N.mp4" | awk '{print "ukuran", $5}'
+      - name: titip ke repo studio
+        env:
+          GH_TOKEN: ${{ secrets.STUDIO_TOKEN }}
+        run: gh release upload "$TAG" "studio/build/chunk_$(printf %02d "$I").mp4" -R "$STUDIO" --clobber
+
+  assemble:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Dewinet/multiplane-studio
+          token: ${{ secrets.STUDIO_TOKEN }}
+          path: studio
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: dependensi
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          pip install -q soundfile numpy
+      - name: ambil potongan
+        working-directory: studio
+        env:
+          GH_TOKEN: ${{ secrets.STUDIO_TOKEN }}
+        run: |
+          node engine/build/plan.mjs --ep "episodes/$EP" --chunks "$CHUNKS" --limit "$LIMIT" $FAKE --out build/plan.json > /dev/null 2>&1
+          gh release download "$TAG" -R "$STUDIO" -D build/chunks -p 'chunk_*.mp4'
+          ls build/chunks | wc -l | awk '{print $1, "potongan"}'
+      - name: gabung + audio
+        working-directory: studio
+        run: |
+          ls build/chunks/chunk_*.mp4 | sort | sed "s#^#file '$PWD/#; s#\$#'#" > build/list.txt
+          ffmpeg -hide_banner -loglevel error -y -f concat -safe 0 -i build/list.txt -c copy -an build/video.mp4
+          python tools/mix.py --ep "episodes/$EP" --video build/video.mp4 --plan build/plan.json --out build/final.mp4
+          ffprobe -v error -show_entries format=duration,size -of default=nw=1 build/final.mp4
+      - name: simpan hasil di repo studio
+        env:
+          GH_TOKEN: ${{ secrets.STUDIO_TOKEN }}
+        run: |
+          out="$EP-${{ github.run_id }}"
+          cp studio/build/final.mp4 "$out.mp4"
+          gh release create "render-$out" -R "$STUDIO" --prerelease --title "render $out" --notes "hasil render otomatis" "$out.mp4" > /dev/null
+          gh release delete "$TAG" -R "$STUDIO" --yes > /dev/null 2>&1 || true
+          echo "selesai: rilis render-$out"

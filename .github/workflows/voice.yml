@@ -1,0 +1,73 @@
+# Suara episode: 1 permintaan TTS (cache berbasis hash) + penyelarasan Whisper.
+# Semua konten (naskah, audio, kode) ada di repo privat; log di sini hanya berisi angka/status.
+name: voice
+on:
+  workflow_dispatch:
+    inputs:
+      ep:
+        description: folder episode di repo studio (episodes/<ep>)
+        default: nokia
+        required: true
+      force:
+        description: paksa TTS ulang walau naskah tidak berubah (memakai 1 jatah harian)
+        type: boolean
+        default: false
+      align_only:
+        description: hanya jalankan Whisper, tanpa TTS
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voice
+  cancel-in-progress: false
+
+jobs:
+  voice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      EP: ${{ inputs.ep }}
+    steps:
+      - name: validasi input
+        run: '[[ "$EP" =~ ^[a-z0-9-]+$ ]] || { echo "nama episode tidak valid"; exit 1; }'
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Dewinet/multiplane-studio
+          token: ${{ secrets.STUDIO_TOKEN }}
+          path: studio
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: dependensi
+        run: pip install -q "faster-whisper>=1.1,<2" soundfile numpy
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: whisper-small-v1
+
+      - name: tts (1 permintaan)
+        if: ${{ !inputs.align_only }}
+        working-directory: studio
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: python tools/tts.py --ep "episodes/$EP" $FORCE
+
+      - name: whisper align
+        working-directory: studio
+        run: python tools/align.py --ep "episodes/$EP"
+
+      - name: simpan ke repo studio
+        working-directory: studio
+        run: |
+          git config user.name "render-bot"
+          git config user.email "render-bot@users.noreply.github.com"
+          git add "episodes/$EP/voice"
+          if git diff --cached --quiet; then echo "tidak ada perubahan"; else git commit -q -m "voice: $EP" && git push -q; fi
