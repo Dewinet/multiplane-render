@@ -1,4 +1,5 @@
-# Suara episode: 1 permintaan TTS (cache berbasis hash) + penyelarasan Whisper.
+# Suara episode: TTS (1 permintaan per ±8 menit narasi, cache berbasis hash per bagian) + penyelarasan Whisper.
+# Bila kuota habis di tengah, bagian yang sudah jadi tetap disimpan; jalankan lagi besok untuk sisanya.
 # Semua konten (naskah, audio, kode) ada di repo privat; log di sini hanya berisi angka/status.
 name: voice
 on:
@@ -8,6 +9,9 @@ on:
         description: folder episode di repo studio (episodes/<ep>)
         default: nokia
         required: true
+      lang:
+        description: bahasa edisi (kosong = edisi utama script.md, mis. en = script.en.md)
+        default: ''
       force:
         description: paksa TTS ulang walau naskah tidak berubah (memakai 1 jatah harian)
         type: boolean
@@ -27,12 +31,16 @@ concurrency:
 jobs:
   voice:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       EP: ${{ inputs.ep }}
+      ED: ${{ inputs.lang }}
+      LANG_ARG: ${{ inputs.lang && format('--lang {0}', inputs.lang) || '' }}
     steps:
       - name: validasi input
-        run: '[[ "$EP" =~ ^[a-z0-9-]+$ ]] || { echo "nama episode tidak valid"; exit 1; }'
+        run: |
+          [[ "$EP" =~ ^[a-z0-9-]+$ ]] || { echo "nama episode tidak valid"; exit 1; }
+          [[ "$ED" =~ ^[a-z]{0,3}$ ]] || { echo "kode bahasa tidak valid"; exit 1; }
 
       - uses: actions/checkout@v4
         with:
@@ -52,22 +60,27 @@ jobs:
           path: ~/.cache/huggingface
           key: whisper-small-v1
 
-      - name: tts (1 permintaan)
+      - name: tts (1 permintaan per bagian)
         if: ${{ !inputs.align_only }}
         working-directory: studio
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           FORCE: ${{ inputs.force && '--force' || '' }}
-        run: python tools/tts.py --ep "episodes/$EP" $FORCE
+        run: python tools/tts.py --ep "episodes/$EP" $LANG_ARG $FORCE
 
       - name: whisper align
         working-directory: studio
-        run: python tools/align.py --ep "episodes/$EP"
+        run: python tools/align.py --ep "episodes/$EP" $LANG_ARG
 
+      # tetap jalan bila tts/align gagal: bagian yang sudah jadi (kuota terpakai) tidak hilang.
+      # timings.json mencatat hash suara, jadi render menolak timing yang tidak cocok dengan voice.flac.
       - name: simpan ke repo studio
+        if: ${{ !cancelled() }}
         working-directory: studio
         run: |
           git config user.name "render-bot"
           git config user.email "render-bot@users.noreply.github.com"
           git add "episodes/$EP/voice"
-          if git diff --cached --quiet; then echo "tidak ada perubahan"; else git commit -q -m "voice: $EP" && git pull -q --rebase && git push -q; fi
+          msg="voice: $EP${ED:+ ($ED)}"
+          if [ -n "$(find "episodes/$EP/voice" -name 'part-*.flac' -print -quit)" ]; then msg="$msg, sebagian (kuota habis)"; fi
+          if git diff --cached --quiet; then echo "tidak ada perubahan"; else git commit -q -m "$msg" && git pull -q --rebase && git push -q; fi

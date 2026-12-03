@@ -8,6 +8,9 @@ on:
         description: folder episode di repo studio (episodes/<ep>)
         default: nokia
         required: true
+      lang:
+        description: bahasa edisi (kosong = edisi utama script.md, mis. en = script.en.md)
+        default: ''
       chunks:
         description: jumlah runner paralel (maks 20)
         default: '20'
@@ -26,7 +29,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: render-${{ inputs.ep }}
+  group: render-${{ inputs.ep }}-${{ inputs.lang }}
   cancel-in-progress: true
 
 env:
@@ -35,6 +38,8 @@ env:
   LIMIT: ${{ inputs.limit }}
   CRF: ${{ inputs.crf }}
   FAKE: ${{ inputs.fake && '--fake' || '' }}
+  ED: ${{ inputs.lang }}
+  LANG_ARG: ${{ inputs.lang && format('--lang {0}', inputs.lang) || '' }}
   STUDIO: Dewinet/multiplane-studio
   HF: hyperframes@0.10.9
   HYPERFRAMES_SKIP_SKILLS: '1'
@@ -51,6 +56,7 @@ jobs:
       - name: validasi input
         run: |
           [[ "$EP" =~ ^[a-z0-9-]+$ ]] || { echo "nama episode tidak valid"; exit 1; }
+          [[ "$ED" =~ ^[a-z]{0,3}$ ]] || { echo "kode bahasa tidak valid"; exit 1; }
           [[ "$CHUNKS" =~ ^[0-9]+$ && "$LIMIT" =~ ^[0-9.]+$ && "$CRF" =~ ^[0-9]+$ ]] || { echo "input angka tidak valid"; exit 1; }
       - uses: actions/checkout@v4
         with:
@@ -62,7 +68,7 @@ jobs:
           node-version: '22'
       - id: plan
         working-directory: studio
-        run: node engine/build/plan.mjs --ep "episodes/$EP" --chunks "$CHUNKS" --limit "$LIMIT" $FAKE --out build/plan.json
+        run: node engine/build/plan.mjs --ep "episodes/$EP" --chunks "$CHUNKS" --limit "$LIMIT" $FAKE $LANG_ARG --out build/plan.json
       - id: rel
         env:
           GH_TOKEN: ${{ secrets.STUDIO_TOKEN }}
@@ -74,7 +80,7 @@ jobs:
   render:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90  # ±48 dtk video per runner untuk episode 16 menit; sebelumnya 7-19 menit per ±25 dtk
     strategy:
       fail-fast: true
       max-parallel: 20
@@ -100,9 +106,9 @@ jobs:
       - name: susun potongan
         working-directory: studio
         run: |
-          node engine/build/plan.mjs --ep "episodes/$EP" --chunks "$CHUNKS" --limit "$LIMIT" $FAKE --out build/plan.json > /dev/null 2>&1
+          node engine/build/plan.mjs --ep "episodes/$EP" --chunks "$CHUNKS" --limit "$LIMIT" $FAKE $LANG_ARG --out build/plan.json > /dev/null 2>&1
           read S E < <(node -e "const c=require('./build/plan.json').chunks[+process.env.I];console.log(c.start,c.end)")
-          node engine/build/bundle.mjs --ep "episodes/$EP" --out build/chunk --start "$S" --end "$E" $FAKE
+          node engine/build/bundle.mjs --ep "episodes/$EP" --out build/chunk --start "$S" --end "$E" $FAKE $LANG_ARG
       - name: render
         working-directory: studio
         run: |
@@ -117,7 +123,7 @@ jobs:
   assemble:
     needs: [plan, render]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       TAG: ${{ needs.plan.outputs.tag }}
     steps:
@@ -141,7 +147,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.STUDIO_TOKEN }}
         run: |
-          node engine/build/plan.mjs --ep "episodes/$EP" --chunks "$CHUNKS" --limit "$LIMIT" $FAKE --out build/plan.json > /dev/null 2>&1
+          node engine/build/plan.mjs --ep "episodes/$EP" --chunks "$CHUNKS" --limit "$LIMIT" $FAKE $LANG_ARG --out build/plan.json > /dev/null 2>&1
           gh release download "$TAG" -R "$STUDIO" -D build/chunks -p 'chunk_*.mp4'
           ls build/chunks | wc -l | awk '{print $1, "potongan"}'
       - name: gabung + audio
@@ -155,7 +161,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.STUDIO_TOKEN }}
         run: |
-          out="$EP-${{ github.run_id }}"
+          out="$EP${ED:+-$ED}-${{ github.run_id }}"
           cp studio/build/final.mp4 "$out.mp4"
           gh release create "render-$out" -R "$STUDIO" --prerelease --title "render $out" --notes "hasil render otomatis" "$out.mp4" > /dev/null
           gh release delete "$TAG" -R "$STUDIO" --yes > /dev/null 2>&1 || true
