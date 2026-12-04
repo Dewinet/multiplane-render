@@ -100,7 +100,13 @@ jobs:
           node-version: '22'
       - name: ffmpeg + chrome
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          # mirror apt kadang macet (assemble pernah tergantung 45 menit): batasi waktu, ulangi 3x
+          for i in 1 2 3; do
+            timeout 240 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq \
+              && timeout 300 sudo apt-get -o Acquire::Retries=3 install -y -qq ffmpeg > /dev/null && break
+            echo "apt percobaan $i gagal, ulangi"; sleep 15
+          done
+          command -v ffmpeg > /dev/null
           npx --yes "$HF" telemetry disable > /dev/null 2>&1 || true
           npx --yes "$HF" browser ensure > /dev/null
       - name: susun potongan
@@ -140,7 +146,13 @@ jobs:
           python-version: '3.11'
       - name: dependensi
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          # mirror apt kadang macet (assemble pernah tergantung 45 menit): batasi waktu, ulangi 3x
+          for i in 1 2 3; do
+            timeout 240 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq \
+              && timeout 300 sudo apt-get -o Acquire::Retries=3 install -y -qq ffmpeg > /dev/null && break
+            echo "apt percobaan $i gagal, ulangi"; sleep 15
+          done
+          command -v ffmpeg > /dev/null
           pip install -q soundfile numpy
       - name: ambil potongan
         working-directory: studio
